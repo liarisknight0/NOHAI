@@ -452,8 +452,8 @@ CONTEXT_RULES: list[ContextRule] = [
     ),
     ContextRule(
         name      = "music_in_browser",
-        condition = _music_browser,
-        rewrite   = _music_browser_route,
+        condition = _music_in_browser,
+        rewrite   = _music_in_browser_route,
     ),
     ContextRule(
         name      = "web_search_in_browser",
