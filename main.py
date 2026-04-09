@@ -24,6 +24,7 @@ import signal
 import logging
 import threading
 import subprocess
+from typing import Optional
 
 from noha.core import logging_setup
 from noha.config.config_manager import config
@@ -35,6 +36,8 @@ from noha.core.pipeline_state import PipelineState
 from noha.core.watchdog import watchdog
 from noha.core.suggestion_engine import suggestion_engine, command_tracker
 from noha.core.context_manager import context_manager
+from noha.core.usage_tracker import usage_tracker
+from noha.core.learning_manager import learning
 
 from ui.ui_events import (
     StateChangedEvent, UserSpokeEvent,
@@ -100,16 +103,16 @@ class ProcessingPipeline:
 
     def __init__(
         self,
-        audio_queue: queue.Queue,
-        whisper: "WhisperEngine",
-        executor: "SkillExecutor",
-        stop_event: threading.Event,
-        ui_queue: queue.Queue = None,
-        suggestion_eng=None,
-        context_manager=None,
+        audio_queue:    "queue.Queue",
+        whisper_engine: "WhisperEngine",
+        executor:       "SkillExecutor",
+        stop_event:     threading.Event,
+        ui_queue:       "Optional[queue.Queue]" = None,
+        suggestion_eng: "Optional[suggestion_engine]" = None,
+        context_manager: "Optional[context_manager]" = None,
     ) -> None:
         self._audio_queue    = audio_queue
-        self._whisper        = whisper
+        self._whisper        = whisper_engine
         self._executor       = executor
         self._stop_event     = stop_event
         self._ui_queue       = ui_queue
@@ -122,6 +125,7 @@ class ProcessingPipeline:
         self._last_time      = 0.0
         self._thread         = None
         self._pending_safety_cmd = None
+        self._text_queue     = queue.Queue()
 
         # First run experience
         from noha.config.config_manager import config
@@ -138,7 +142,7 @@ class ProcessingPipeline:
         if self._thread and self._thread.is_alive():
             return
         self.running = True
-        self._thread = threading.Thread(target=self._run, name="noha-pipeline", daemon=True)
+        self._thread = threading.Thread(target=self.run, args=(self._stop_event,), name="noha-pipeline", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
@@ -146,13 +150,120 @@ class ProcessingPipeline:
         self._stop_event.set()
 
     def is_alive(self) -> bool:
-        return self._thread and self._thread.is_alive()
+        """Return True if the pipeline worker thread is running."""
+        return self._thread is not None and self._thread.is_alive()
 
     def restart(self) -> None:
-        logger.warning("Pipeline checking restart...")
+        """Stop and restart the pipeline cleanly."""
+        logger.warning("ProcessingPipeline: restarting after unexpected stop.")
+        self.stop()
+        if self._thread:
+            self._thread.join(timeout=2.0)
         self.start()
 
-    def _run(self) -> None:
+    def submit_text(self, text: str) -> None:
+        """External entry point for typed text input."""
+        if not text or not text.strip():
+            return
+        logger.debug("Pipeline: text command submitted: %r", text)
+        self._text_queue.put(text)
+
+    def _process_text_command(self, text: str, is_voice: bool = True) -> None:
+        """
+        The core command processing logic shared by both voice and text inputs.
+        
+        Phase 10/14/18 logic (suggestions, recovery, safety) is applied here.
+        """
+
+        # Deduplication (voice only to prevent loop artifacts, text is intentional)
+        if is_voice:
+            if text == self._last_text and (time.monotonic() - self._last_time) < 3.0:
+                self._set_state(PipelineState.LISTENING)
+                return
+            self._last_text = text
+            self._last_time = time.monotonic()
+
+        self._emit_user_spoke(text)
+        self._set_state(PipelineState.EXECUTING)
+
+        normalised = text.strip().lower()
+
+        # ---- Phase 10: Suggestion yes/no interception ----
+        if self._suggestion_eng and self._suggestion_eng.has_pending():
+            if normalised in _CONFIRM_PHRASES:
+                result = self._suggestion_eng.confirm()
+                self._emit_response(result or "Done!")
+                command_tracker.record(text)
+                usage_tracker.record_command("suggestion")
+                self._set_state(PipelineState.LISTENING)
+                return
+            elif normalised in _DISMISS_PHRASES:
+                self._suggestion_eng.dismiss()
+                self._emit_response("Okay, ignoring that.")
+                self._set_state(PipelineState.LISTENING)
+                return
+            self._suggestion_eng.dismiss()
+
+        # ---- Phase 14: Error recovery interception ----
+        try:
+            from noha.core.recovery_engine import recovery_engine
+            if recovery_engine.has_pending():
+                resolved_cmd = recovery_engine.resolve(normalised)
+                if resolved_cmd:
+                    logger.info("Pipeline: user selected recovery option → %r", resolved_cmd)
+                    self._emit_response("Got it, executing now.")
+                    response = self._executor.execute(resolved_cmd)
+                    command_tracker.record(resolved_cmd)
+                    if self._ctx_mgr: self._ctx_mgr.record_action(resolved_cmd)
+                    learning.observe(resolved_cmd)
+                    usage_tracker.record_command("recovery")
+                    self._emit_response(response)
+                    self._set_state(PipelineState.LISTENING)
+                    return
+                elif normalised in ("cancel", "no", "nevermind", "stop", "ignore", "skip", "none"):
+                    self._emit_response("Okay, nevermind.")
+                    self._set_state(PipelineState.LISTENING)
+                    return
+        except Exception as exc:
+            logger.warning("Pipeline: recovery interception failed: %s", exc)
+
+        # ---- Phase 18: Safety Confirmations ----
+        if self._pending_safety_cmd:
+            if normalised in ("yes", "do it", "sure", "yeah", "okay", "yep"):
+                cmd_to_run = self._pending_safety_cmd
+                self._pending_safety_cmd = None
+                response = self._executor.execute(cmd_to_run)
+                usage_tracker.record_command("safety_approved")
+                self._emit_response(response)
+            else:
+                self._pending_safety_cmd = None
+                self._emit_response("Action cancelled.")
+            self._set_state(PipelineState.LISTENING)
+            return
+
+        risky_keywords = ["shutdown", "restart pc", "log off", "format", "delete"]
+        if any(k in normalised for k in risky_keywords):
+            self._pending_safety_cmd = text
+            self._emit_response("That sounds like a risky action. Are you sure you want to do that?")
+            self._set_state(PipelineState.LISTENING)
+            return
+
+        # ---- Normal skill/AI execution ----
+        try:
+            response = self._executor.execute(text)
+            command_tracker.record(text)
+            if self._ctx_mgr: self._ctx_mgr.record_action(text)
+            usage_tracker.record_command("pipeline")
+            learning.observe(text)
+            self._emit_response(response)
+        except Exception as exc:
+            logger.error("Pipeline execution error: %s", exc)
+            usage_tracker.record_error()
+            self._emit_response("I encountered a critical error while executing that.")
+            
+        self._set_state(PipelineState.LISTENING)
+
+    def run(self, stop_event: threading.Event) -> None:
         """Main loop: listens, processes, speaks, repeats."""
         logger.info("ProcessingPipeline loop begin.")
         self._set_state(PipelineState.LISTENING)
@@ -162,111 +273,34 @@ class ProcessingPipeline:
             self._emit_response(self._root_startup_msg)
             self._root_startup_msg = None
 
-        from noha.core.usage_tracker import usage_tracker
-        from noha.core.learning_manager import learning
-
-        while not self._stop_event.is_set() and self.running:
+        while not stop_event.is_set() and self.running:
+            # 1. Check for typed text commands first (high priority, zero transcription latency)
             try:
-                pcm_bytes = self._audio_queue.get(timeout=0.5)
+                cmd_text = self._text_queue.get(timeout=0.05)
+                self._process_text_command(cmd_text, is_voice=False)
+                continue
+            except queue.Empty:
+                pass
+
+            # 2. Check for voice audio
+            try:
+                pcm_bytes = self._audio_queue.get(timeout=0.05)
+                if not pcm_bytes:
+                    continue
+                    
+                self._set_state(PipelineState.PROCESSING)
+                text = self._whisper.transcribe(pcm_bytes)
+                if not text:
+                    self._set_state(PipelineState.LISTENING)
+                    continue
+
+                self._process_text_command(text, is_voice=True)
+
             except queue.Empty:
                 continue
             except Exception as exc:
-                logger.error("Pipeline: unexpected queue error: %s", exc, exc_info=True)
-                continue
-                
-            self._set_state(PipelineState.PROCESSING)
-            text = self._whisper.transcribe(pcm_bytes)
-            if not text:
+                logger.error("Pipeline loop error: %s", exc, exc_info=True)
                 self._set_state(PipelineState.LISTENING)
-                continue
-
-            # Deduplication
-            if text == self._last_text and (time.monotonic() - self._last_time) < 3.0:
-                self._set_state(PipelineState.LISTENING)
-                continue
-
-            self._last_text = text
-            self._last_time = time.monotonic()
-            self._emit_user_spoke(text)
-
-            self._set_state(PipelineState.EXECUTING)
-
-            normalised = text.strip().lower()
-
-            # ---- Phase 10: Suggestion yes/no interception ----
-            if self._suggestion_eng and self._suggestion_eng.has_pending():
-                if normalised in _CONFIRM_PHRASES:
-                    result = self._suggestion_eng.confirm()
-                    self._emit_response(result or "Done!")
-                    command_tracker.record(text)
-                    usage_tracker.record_command("suggestion")
-                    self._set_state(PipelineState.LISTENING)
-                    continue
-                elif normalised in _DISMISS_PHRASES:
-                    self._suggestion_eng.dismiss()
-                    self._emit_response("Okay, ignoring that.")
-                    self._set_state(PipelineState.LISTENING)
-                    continue
-                self._suggestion_eng.dismiss()
-
-            # ---- Phase 14: Error recovery interception ----
-            try:
-                from noha.core.recovery_engine import recovery_engine
-                if recovery_engine.has_pending():
-                    resolved_cmd = recovery_engine.resolve(normalised)
-                    if resolved_cmd:
-                        logger.info("Pipeline: user selected recovery option → %r", resolved_cmd)
-                        self._emit_response("Got it, executing now.")
-                        response = self._executor.execute(resolved_cmd)
-                        command_tracker.record(resolved_cmd)
-                        if self._ctx_mgr: self._ctx_mgr.record_action(resolved_cmd)
-                        learning.observe(resolved_cmd)
-                        usage_tracker.record_command("recovery")
-                        self._emit_response(response)
-                        self._set_state(PipelineState.LISTENING)
-                        continue
-                    elif normalised in ("cancel", "no", "nevermind", "stop", "ignore", "skip", "none"):
-                        self._emit_response("Okay, nevermind.")
-                        self._set_state(PipelineState.LISTENING)
-                        continue
-            except Exception as exc:
-                logger.warning("Pipeline: recovery interception failed: %s", exc)
-
-            # ---- Phase 18: Safety Confirmations ----
-            if self._pending_safety_cmd:
-                if normalised in ("yes", "do it", "sure", "yeah", "okay", "yep"):
-                    cmd_to_run = self._pending_safety_cmd
-                    self._pending_safety_cmd = None
-                    response = self._executor.execute(cmd_to_run)
-                    usage_tracker.record_command("safety_approved")
-                    self._emit_response(response)
-                else:
-                    self._pending_safety_cmd = None
-                    self._emit_response("Action cancelled.")
-                self._set_state(PipelineState.LISTENING)
-                continue
-
-            risky_keywords = ["shutdown", "restart pc", "log off", "format", "delete"]
-            if any(k in normalised for k in risky_keywords):
-                self._pending_safety_cmd = text
-                self._emit_response("That sounds like a risky action. Are you sure you want to do that?")
-                self._set_state(PipelineState.LISTENING)
-                continue
-
-            # ---- Normal skill/AI execution ----
-            try:
-                response = self._executor.execute(text)
-                command_tracker.record(text)
-                if self._ctx_mgr: self._ctx_mgr.record_action(text)
-                usage_tracker.record_command("pipeline")
-                learning.observe(text)
-                self._emit_response(response)
-            except Exception as exc:
-                logger.error("Pipeline execution error: %s", exc)
-                usage_tracker.record_error()
-                self._emit_response("I encountered a critical error while executing that.")
-                
-            self._set_state(PipelineState.LISTENING)
 
         self._set_state(PipelineState.IDLE)
         self._emit(ShutdownEvent())
@@ -412,12 +446,12 @@ def main() -> None:
     listener = AudioListener()
     pipeline = ProcessingPipeline(
         audio_queue     = listener.audio_queue,
-        whisper         = whisper,
+        whisper_engine  = whisper,
         executor        = executor,
         stop_event      = stop_event,
         ui_queue        = ui_queue,
         suggestion_eng  = suggestion_engine,
-        context_manager = context_manager,
+        context_manager  = context_manager,
     )
     listener._state_callback = (
         lambda s: pipeline._set_state(PipelineState.RECORDING)
@@ -444,7 +478,7 @@ def main() -> None:
         try:
             from ui.main_window import NohaWindow
             from ui.system_tray import SystemTrayIcon
-            window = NohaWindow(ui_queue, tts, lambda: _trigger_shutdown("window close"))
+            window = NohaWindow(ui_queue, tts, lambda: _trigger_shutdown("window close"), pipeline)
             tray   = SystemTrayIcon(window, lambda: _trigger_shutdown("tray exit"), tts)
             window._tray = tray
             tray.start()

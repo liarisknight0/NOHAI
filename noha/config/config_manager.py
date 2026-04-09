@@ -89,12 +89,12 @@ _DEFAULTS: dict[str, Any] = {
     "personality_enabled":  True,        # Phase 15: natural voice variations
     "hybrid_mode":          True,        # Phase 17: offline/online fallback
     "online_ai_enabled":    True,        # Phase 17: use cloud AI for complex queries
+    "first_run":            True,        # Show welcome message once
     "cooldown_sec":         1.5,
     "ai_model":             "llama3",  # Ollama model name to use
     "ai_context_turns":     5,         # number of past turns to include
     "ai_timeout_sec":       30.0,      # max seconds to wait for LLM response
     "shutdown_timeout_sec": 2.0,       # Phase 9: seconds to wait for "Goodbye"
-    "first_run":            True,      # Phase 10: track first-time launch experience
 }
 
 

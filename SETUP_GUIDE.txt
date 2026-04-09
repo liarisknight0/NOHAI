@@ -1,0 +1,87 @@
+# Noha AI Assistant - Setup Guide
+==============================
+
+Noha is a local-first, privacy-focused AI assistant for Windows. 
+This guide will help you set it up on a new device.
+
+## 1. System Requirements
+- OS: Windows 10 or 11 (Home/Pro).
+- Python: Version 3.10 or newer.
+- Hardware: Microphone required for voice commands.
+- Storage: ~500 MB for model weights (downloaded on first run).
+
+## 2. Prerequisites
+If you haven't installed Python yet, download it from https://www.python.org/
+> IMPORTANT: During installation, ensure "Add Python to PATH" is checked.
+
+## 3. Installation Steps
+1. Open a Terminal (PowerShell or Command Prompt) and navigate to the project folder.
+2. Create a virtual environment to keep dependencies isolated:
+   ```powershell
+   python -m venv .venv
+   ```
+3. Activate the virtual environment:
+   ```powershell
+   .venv\Scripts\activate
+   ```
+4. Install all required libraries:
+   ```powershell
+   pip install -r requirements.txt
+   ```
+
+## 4. Running Noha
+With the virtual environment activated, launch the main application:
+```powershell
+python main.py
+```
+On the first run, Noha will download the Whisper transcription model (Base size). This might take a minute depending on your internet connection.
+
+## 5. Troubleshooting
+- **Microphone not working**: Ensure your microphone is the default recording device in Windows Sound Settings.
+- **UI doesn't appear**: Noha might start in the System Tray (notification area). Check the bottom right corner of your taskbar.
+- **Missing DLLs**: If you see errors about "portaudio", try reinstalling sounddevice: `pip install --force-reinstall sounddevice`.
+
+---
+Happy assisted computing with Noha!
+
+## 6. Optional: Local AI with Ollama
+Noha can use a local Large Language Model (LLM) for conversation when no specific skill matches your request. This is handled by **Ollama**, which runs entirely offline.
+
+### Installation & Setup
+1. **Download Ollama**: Visit [ollama.com](https://ollama.com) and install the Windows version.
+2. **Download a Model**: Open a terminal and run:
+   ```powershell
+   ollama pull llama3
+   ```
+   *Note: Noha uses `llama3` by default (~4.7 GB). You can use smaller models like `phi3` or `tinyllama` for faster responses on older hardware.*
+3. **Start the Service**: Usually, Ollama starts automatically in the background. If not, run `ollama serve`.
+
+### Configuration
+You can customize the AI behavior in `config/settings.json`:
+- `"ai_model": "llama3"` — Change this to use a different pulled model.
+- `"ai_chat": true` — Set to `false` to disable the AI fallback entirely.
+- `"ai_timeout_sec": 30.0` — Maximum time Noha will wait for the AI to "think".
+
+### Technical Implementation (Under the Hood)
+Noha connects to Ollama via its local REST API. The core logic resides in `noha/core/ai_engine.py`. Here's a simplified version of how Noha communicates with the local AI:
+
+```python
+import json
+import urllib.request
+
+def ask_local_ai(prompt):
+    url = "http://localhost:11434/api/generate"
+    payload = {
+        "model": "llama3",
+        "prompt": prompt,
+        "stream": False
+    }
+    
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST")
+    
+    with urllib.request.urlopen(req) as resp:
+        data = json.loads(resp.read().decode())
+        return data["response"]
+```
+This ensures your conversations never leave your device, maintaining 100% privacy.

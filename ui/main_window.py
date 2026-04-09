@@ -117,10 +117,12 @@ class NohaWindow:
         ui_queue:   queue.Queue,
         tts_worker  = None,
         on_close    = None,
+        pipeline    = None,
     ) -> None:
         self._queue       = ui_queue
         self._tts         = tts_worker
         self._on_close    = on_close
+        self._pipeline    = pipeline
         self._state       = PipelineState.IDLE
         self._msg_count   = 0
         self._tray        = None     # set externally by SystemTrayIcon
@@ -182,6 +184,10 @@ class NohaWindow:
         )
         self._chat_frame.pack(fill="both", expand=True, padx=16, pady=(8, 0))
         self._chat_frame.columnconfigure(0, weight=1)
+
+        # ---- Input area ----
+        self._input_frame = self._build_input_frame()
+        self._input_frame.pack(fill="x", padx=16, pady=(0, 8))
 
         # ---- Status bar ----
         self._statusbar = self._build_statusbar()
@@ -271,6 +277,55 @@ class NohaWindow:
         ).pack(side="right", padx=16)
 
         return bar
+
+    def _build_input_frame(self) -> ctk.CTkFrame:
+        frame = ctk.CTkFrame(self._root, fg_color="transparent", height=50)
+        frame.pack_propagate(False)
+
+        # Background for input box
+        inner = ctk.CTkFrame(frame, fg_color=C_PANEL, corner_radius=12)
+        inner.pack(fill="both", expand=True)
+
+        self._input_entry = ctk.CTkEntry(
+            inner,
+            placeholder_text = "Type a command or ask me something...",
+            font             = _FONT_BODY,
+            fg_color         = "transparent",
+            border_width     = 0,
+            text_color       = C_TEXT,
+        )
+        self._input_entry.pack(side="left", padx=(12, 0), fill="both", expand=True)
+        self._input_entry.bind("<Return>", self._on_submit)
+
+        self._send_btn = ctk.CTkButton(
+            inner, 
+            text="Send", 
+            width=60, 
+            height=32,
+            fg_color=C_ACCENT, 
+            hover_color=C_ACCENT_DIM,
+            font=_FONT_SMALL,
+            corner_radius=8,
+            command=self._on_submit,
+        )
+        self._send_btn.pack(side="right", padx=8, pady=8)
+
+        return frame
+
+    def _on_submit(self, event=None) -> None:
+        text = self._input_entry.get().strip()
+        if not text:
+            return
+        
+        # Clear input immediately for responsiveness
+        self._input_entry.delete(0, "end")
+        
+        if self._pipeline:
+            self._pipeline.submit_text(text)
+        else:
+            # In headless or just detached mode, at least show it in UI
+            self._add_user_bubble(text)
+            self._add_noha_bubble("I'm sorry, I'm currently in a mode where I can't process typed commands.")
 
     # ------------------------------------------------------------------
     # Chat messages

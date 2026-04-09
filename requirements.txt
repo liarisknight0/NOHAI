@@ -1,25 +1,21 @@
-# Noha Phase 1 — Dependencies
+# Noha AI Assistant - Dependencies
 # Install with:  pip install -r requirements.txt
-#
-# Note: faster-whisper will download model weights on first run (base ~150 MB).
-# For GPU acceleration, install: pip install faster-whisper[cuda]
-# and set device="cuda" / compute_type="float16" in whisper_engine.py.
 
-# --- Audio capture ---
-sounddevice>=0.4.6          # cross-platform PortAudio wrapper (mic streaming)
+# --- Audio & Speech ---
+sounddevice>=0.4.6          # Mic streaming
+webrtcvad-wheels>=2.0.14    # Voice Activity Detection (Windows binary)
+faster-whisper>=1.0.0       # Local Transcription (Base model ~150 MB)
+pyttsx3>=2.90               # Text-to-Speech
 
-# --- Voice Activity Detection ---
-webrtcvad-wheels>=2.0.14    # webrtcvad pre-built binary for Windows (avoids C build)
+# --- UI & Interaction ---
+customtkinter>=5.1.0        # Modern GUI
+pystray>=0.19.4             # System Tray
+Pillow>=9.5.0               # Image processing for UI icons
+pyautogui>=0.9.54           # Keyboard automation (YouTube/app control)
 
-# --- Speech Recognition ---
-faster-whisper>=1.0.0       # CTranslate2-based Whisper (fast CPU + GPU inference)
+# --- Windows System ---
+pycaw>=20230407             # Audio volume control
+comtypes>=1.2.1             # COM interop (required by pycaw/pyttsx3)
 
-# --- Windows Volume Control ---
-pycaw>=20230407             # Windows Audio Session API (IAudioEndpointVolume)
-comtypes>=1.2.1             # COM interop required by pycaw
-
-# --- Core utilities (usually pre-installed but pinned for reproducibility) ---
+# --- Core ---
 numpy>=1.24.0
-
-# --- YouTube playback control (keyboard automation) ---
-pyautogui>=0.9.54           # press() sends keyboard events to focused window
